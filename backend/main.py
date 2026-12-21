@@ -45,7 +45,7 @@ async def lifespan(app: FastAPI):
         await close_http_client()
 
 
-app = FastAPI(title="智仓 Pro · 投资决策平台 API", version="2.0.0", lifespan=lifespan)
+app = FastAPI(title="QuantFolio API", version="2.0.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,

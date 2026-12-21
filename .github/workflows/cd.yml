@@ -30,6 +30,7 @@ jobs:
         run: |
           owner="${GITHUB_REPOSITORY_OWNER,,}"
           repo="${GITHUB_REPOSITORY#*/}"
+          repo="${repo,,}"
           echo "api=ghcr.io/$owner/$repo-api" >> "$GITHUB_OUTPUT"
           echo "market=ghcr.io/$owner/$repo-market" >> "$GITHUB_OUTPUT"
           echo "web=ghcr.io/$owner/$repo-web" >> "$GITHUB_OUTPUT"
