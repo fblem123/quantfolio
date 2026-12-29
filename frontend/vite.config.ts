@@ -5,7 +5,7 @@ import react from '@vitejs/plugin-react'
 
 const workspacePage: Connect.NextHandleFunction = (request, _response, next) => {
   const [path, query] = (request.url ?? '').split('?')
-  if (/^\/(portfolio|watchlist|strategy|transactions|portfolio-assistant)\/?$/i.test(path)) {
+  if (/^\/(portfolio|watchlist|strategy|transactions|knowledge|portfolio-assistant|automation)\/?$/i.test(path)) {
     request.url = query ? `/workspace.html?${query}` : '/workspace.html'
   }
   next()

@@ -15,6 +15,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import socket
 import ssl
 import subprocess
@@ -25,12 +26,15 @@ import urllib.request
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CN_TZ = timezone(timedelta(hours=8))
 
 CLOUD_URL = os.environ.get("QF_CLOUD_URL", "https://quantfolio-desk.cloud.run").rstrip("/")
 SERVER_URL = os.environ.get("QF_SERVER_URL", "https://agentzc.online").rstrip("/")
+CLOUD_RUN_SERVICE = os.environ.get("QF_CLOUD_RUN_SERVICE", "quantfolio")
+CLOUD_RUN_REGION = os.environ.get("QF_GCP_REGION", "us-west2")
 
 
 def check_tls_days(host: str, port: int = 443) -> dict[str, Any]:
@@ -237,39 +241,178 @@ def scan_codebase_opportunities() -> dict[str, Any]:
     }
 
 
+_DNS_ERROR_MARKERS = (
+    "temporary failure in name resolution",
+    "errno -3",
+    "name or service not known",
+    "nodename nor servname",
+    "gaierror",
+)
+
+
+def _is_dns_resolution_error(error: Any) -> bool:
+    if not error:
+        return False
+    lower = str(error).lower()
+    return any(marker in lower for marker in _DNS_ERROR_MARKERS)
+
+
+def detect_egress_block(
+    endpoints: dict[str, dict[str, Any]],
+    tls: dict[str, dict[str, Any]],
+    market: dict[str, Any],
+) -> dict[str, Any]:
+    """Detect when all external probes fail simultaneously with local DNS resolution errors."""
+    probes = [
+        *endpoints.values(),
+        *tls.values(),
+        *market.get("details", {}).values(),
+    ]
+    blocked = bool(probes) and all(
+        (not p.get("ok")) and _is_dns_resolution_error(p.get("error"))
+        for p in probes
+    )
+    hosts: list[str] = []
+    for candidate in (urlsplit(CLOUD_URL).hostname, urlsplit(SERVER_URL).hostname, "qt.gtimg.cn"):
+        if candidate and candidate not in hosts:
+            hosts.append(candidate)
+    return {
+        "blocked": blocked,
+        "blocked_hosts": hosts if blocked else [],
+        "reason": "All external probes failed with local DNS resolution error (Errno -3)" if blocked else "",
+    }
+
+
+def _detect_gcloud_project(env: dict[str, str]) -> str:
+    explicit = os.environ.get("QF_GCP_PROJECT", "").strip()
+    if explicit:
+        return explicit
+    try:
+        proc = subprocess.run(
+            ["gcloud", "config", "get-value", "project", "--quiet"],
+            capture_output=True, text=True, timeout=10, check=False, env=env,
+        )
+    except Exception:
+        return ""
+    value = proc.stdout.strip()
+    return "" if not value or value == "(unset)" else value
+
+
+def probe_cloud_run_control_plane() -> dict[str, Any]:
+    """Read-only Cloud Run health check via gcloud when direct HTTPS egress is blocked."""
+    if not shutil.which("gcloud"):
+        return {"checked": False, "ok": None, "reason": "gcloud CLI not found"}
+    env = os.environ.copy()
+    env["CLOUDSDK_CORE_INTERACTIVE_UX_STYLE"] = "OFF"
+    project = _detect_gcloud_project(env)
+    if not project:
+        return {"checked": False, "ok": None, "reason": "gcloud project not configured"}
+
+    t0 = time.perf_counter()
+    try:
+        proc = subprocess.run(
+            [
+                "gcloud", "run", "services", "describe", CLOUD_RUN_SERVICE,
+                f"--project={project}",
+                f"--billing-project={project}",
+                f"--region={CLOUD_RUN_REGION}",
+                "--format=json",
+                "--quiet",
+            ],
+            capture_output=True, text=True, timeout=25, check=False, env=env,
+        )
+        ms = int((time.perf_counter() - t0) * 1000)
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout).strip().splitlines()[-1:] or ["gcloud describe failed"]
+            return {"checked": True, "ok": False, "service": CLOUD_RUN_SERVICE, "region": CLOUD_RUN_REGION, "error": err[0][:240], "ms": ms}
+        payload = json.loads(proc.stdout)
+        status = payload.get("status", {})
+        conditions = {
+            c.get("type"): c.get("status")
+            for c in status.get("conditions", [])
+            if c.get("type")
+        }
+        ready = conditions.get("Ready") == "True"
+        return {
+            "checked": True,
+            "ok": ready,
+            "service": CLOUD_RUN_SERVICE,
+            "region": CLOUD_RUN_REGION,
+            "revision": status.get("latestReadyRevisionName"),
+            "conditions": {
+                k: conditions[k]
+                for k in ("Ready", "ConfigurationsReady", "RoutesReady")
+                if k in conditions
+            },
+            "ms": ms,
+        }
+    except Exception as exc:
+        return {
+            "checked": True,
+            "ok": False,
+            "service": CLOUD_RUN_SERVICE,
+            "region": CLOUD_RUN_REGION,
+            "error": f"{type(exc).__name__}: {exc}",
+            "ms": int((time.perf_counter() - t0) * 1000),
+        }
+
+
 def build_recommendations(report: dict[str, Any]) -> list[dict[str, str]]:
     recs: list[dict[str, str]] = []
-    # Check endpoints
-    for label, probe in report["endpoints"].items():
-        if not probe.get("ok"):
-            recs.append({
-                "severity": "HIGH",
-                "area": "线上可用性",
-                "issue": f"{label} 检测异常（status={probe.get('status')}, err={probe.get('error', '')}）",
-                "proposal": "优先排查对应服务状态与最近变更，确认恢复后再做其他迭代。",
-            })
-        elif probe.get("ms", 0) > 3000:
-            recs.append({
-                "severity": "MEDIUM",
-                "area": "响应延迟",
-                "issue": f"{label} 响应耗时 {probe['ms']} ms（冷启动或上游慢查询）",
-                "proposal": "观察是否由 Cloud Run 缩容冷启动引起，或优化接口缓存。",
-            })
-    for host, tls in report["tls"].items():
-        if not tls.get("ok"):
-            recs.append({
-                "severity": "HIGH",
-                "area": "TLS 证书",
-                "issue": f"{host} 证书异常或即将过期（{tls}）",
-                "proposal": "检查 Caddy / Cloud Run 托管证书自动续期状态。",
-            })
-    if not report["market"].get("ok"):
+    egress = report.get("egress_block", {})
+    if egress.get("blocked"):
+        hosts = "、".join(egress.get("blocked_hosts", []))
+        cp = report.get("cloud_run_control_plane", {})
+        cp_note = (
+            f"已自动降级通过 gcloud 控制面核验 Cloud Run（{cp.get('revision') or cp.get('service')}，Ready={cp.get('ok')}）。"
+            if cp.get("checked")
+            else "未能运行 gcloud 控制面核验。"
+        )
         recs.append({
-            "severity": "HIGH",
-            "area": "行情源",
-            "issue": f"上游行情探针异常：{json.dumps(report['market']['details'], ensure_ascii=False)}",
-            "proposal": "检查腾讯/天天基金接口字段是否变化，必要时更新解析适配器。",
+            "severity": "MEDIUM",
+            "area": "沙箱出网受限 (NETWORK_EGRESS_BLOCKED)",
+            "issue": f"当前运行环境无法解析外网 DNS（{hosts} 均返回 Errno -3），外网 HTTPS/TLS 与实时行情探测被跳过，非业务宕机。{cp_note}",
+            "proposal": f"如需在定时任务中直接探测外网 HTTPS/TLS 与实时行情，请将 {hosts} 加入运行环境的 allowed_hosts（或在原服务器配置轻量外网探针）。",
         })
+        if cp.get("checked") and not cp.get("ok"):
+            recs.append({
+                "severity": "HIGH",
+                "area": "Cloud Run 控制面",
+                "issue": f"Cloud Run 服务 {cp.get('service')} 控制面状态异常（{cp.get('error') or cp.get('conditions')}）",
+                "proposal": "立即排查 Cloud Run 修订状态与配置变更。",
+            })
+    else:
+        # Check endpoints
+        for label, probe in report["endpoints"].items():
+            if not probe.get("ok"):
+                recs.append({
+                    "severity": "HIGH",
+                    "area": "线上可用性",
+                    "issue": f"{label} 检测异常（status={probe.get('status')}, err={probe.get('error', '')}）",
+                    "proposal": "优先排查对应服务状态与最近变更，确认恢复后再做其他迭代。",
+                })
+            elif probe.get("ms", 0) > 3000:
+                recs.append({
+                    "severity": "MEDIUM",
+                    "area": "响应延迟",
+                    "issue": f"{label} 响应耗时 {probe['ms']} ms（冷启动或上游慢查询）",
+                    "proposal": "观察是否由 Cloud Run 缩容冷启动引起，或优化接口缓存。",
+                })
+        for host, tls in report["tls"].items():
+            if not tls.get("ok"):
+                recs.append({
+                    "severity": "HIGH",
+                    "area": "TLS 证书",
+                    "issue": f"{host} 证书异常或即将过期（{tls}）",
+                    "proposal": "检查 Caddy / Cloud Run 托管证书自动续期状态。",
+                })
+        if not report["market"].get("ok"):
+            recs.append({
+                "severity": "HIGH",
+                "area": "行情源",
+                "issue": f"上游行情探针异常：{json.dumps(report['market']['details'], ensure_ascii=False)}",
+                "proposal": "检查腾讯/天天基金接口字段是否变化，必要时更新解析适配器。",
+            })
     for suite in report["backend_tests"].get("suites", []):
         if not suite["ok"]:
             recs.append({
@@ -312,6 +455,7 @@ def build_recommendations(report: dict[str, Any]) -> list[dict[str, str]]:
 
 
 def render_markdown(report: dict[str, Any]) -> str:
+    egress_blocked = bool(report.get("egress_block", {}).get("blocked"))
     lines = [
         f"# QuantFolio 每日半自动化巡检报告（{report['date_cn']}）",
         "",
@@ -323,17 +467,43 @@ def render_markdown(report: dict[str, Any]) -> str:
         "| --- | --- | --- | --- |",
     ]
     for name, p in report["endpoints"].items():
-        st = "PASS" if p["ok"] else "FAIL"
+        if p["ok"]:
+            st = "PASS"
+        elif egress_blocked and _is_dns_resolution_error(p.get("error")):
+            st = "BLOCKED (DNS)"
+        else:
+            st = "FAIL"
         info = f"HTTP {p.get('status')}" if "status" in p else p.get("error", "")
         lines.append(f"| {name} | {st} | {info} | {p.get('ms', '-')} ms |")
     for host, tls in report["tls"].items():
-        st = "PASS" if tls["ok"] else "FAIL"
+        if tls["ok"]:
+            st = "PASS"
+        elif egress_blocked and _is_dns_resolution_error(tls.get("error")):
+            st = "BLOCKED (DNS)"
+        else:
+            st = "FAIL"
         info = f"剩余 {tls['days_left']} 天" if "days_left" in tls else tls.get("error", "")
         lines.append(f"| TLS `{host}` | {st} | {info} | {tls.get('ms', '-')} ms |")
 
+    cp = report.get("cloud_run_control_plane", {})
+    if cp.get("checked"):
+        st = "PASS" if cp.get("ok") else "FAIL"
+        if cp.get("ok"):
+            conds = ", ".join(f"{k}={v}" for k, v in cp.get("conditions", {}).items())
+            info = f"revision `{cp.get('revision')}` ({conds})"
+        else:
+            info = str(cp.get("error") or cp.get("conditions") or "unhealthy")
+        lines.append(f"| Cloud Run 控制面 (`gcloud`) | {st} | {info} | {cp.get('ms', '-')} ms |")
+
     lines.extend(["", "## 2. 行情源实时新鲜度"])
     for k, v in report["market"]["details"].items():
-        lines.append(f"- `{k}`: `{'PASS' if v.get('ok') else 'FAIL'}` — `{json.dumps(v, ensure_ascii=False)}`")
+        if v.get("ok"):
+            st = "PASS"
+        elif egress_blocked and _is_dns_resolution_error(v.get("error")):
+            st = "BLOCKED (DNS)"
+        else:
+            st = "FAIL"
+        lines.append(f"- `{k}`: `{st}` — `{json.dumps(v, ensure_ascii=False)}`")
 
     lines.extend(["", "## 3. 自动化回归测试与前端类型检查"])
     for s in report["backend_tests"].get("suites", []):
@@ -369,11 +539,15 @@ def main() -> int:
         "原服务器 agentzc.online /": probe_http(f"{SERVER_URL}/", (200, 301, 302, 401, 403)),
         "原服务器 agentzc.online /health (网关保护)": probe_http(f"{SERVER_URL}/health", (200, 401, 403)),
     }
+    cloud_host = urlsplit(CLOUD_URL).hostname or "quantfolio-desk.cloud.run"
+    server_host = urlsplit(SERVER_URL).hostname or "agentzc.online"
     tls = {
-        "quantfolio-desk.cloud.run": check_tls_days("quantfolio-desk.cloud.run"),
-        "agentzc.online": check_tls_days("agentzc.online"),
+        cloud_host: check_tls_days(cloud_host),
+        server_host: check_tls_days(server_host),
     }
     market = probe_live_market_sources()
+    egress_block = detect_egress_block(endpoints, tls, market)
+    cloud_run_cp = probe_cloud_run_control_plane() if egress_block["blocked"] else {"checked": False, "ok": None}
     backend_tests = {"ok": True, "suites": []} if args.skip_tests else run_backend_tests()
     frontend = {"ok": True, "tsc_ms": 0, "tsc_errors": "", "large_assets": []} if args.skip_tests else run_frontend_audit()
     code_scan = scan_codebase_opportunities()
@@ -384,6 +558,8 @@ def main() -> int:
         "endpoints": endpoints,
         "tls": tls,
         "market": market,
+        "egress_block": egress_block,
+        "cloud_run_control_plane": cloud_run_cp,
         "backend_tests": backend_tests,
         "frontend": frontend,
         "code_scan": code_scan,
