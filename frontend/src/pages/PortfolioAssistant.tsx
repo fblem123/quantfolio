@@ -3,7 +3,7 @@ import { Alert, Button, Form, Input, Segmented, Space, Table, Typography } from 
 import { ArrowUpOutlined, CommentOutlined, HistoryOutlined, PlusOutlined, StopOutlined } from '@ant-design/icons'
 import type { TableColumnsType } from 'antd'
 import { useWorkspace } from '../context/WorkspaceContext'
-import { createUuid, workspaceHeaders } from '../api/client'
+import { createUuid, workspaceHeadersAsync } from '../api/client'
 import type { KnowledgeCitation } from '../api/types'
 import McpAccess from '../components/McpAccess'
 
@@ -83,7 +83,7 @@ class AssistantHttpError extends Error {
 
 async function request(path: string, options: RequestInit) {
   const headers = new Headers(options.headers)
-  for (const [name, value] of Object.entries(workspaceHeaders() ?? {})) headers.set(name, value)
+  for (const [name, value] of Object.entries(await workspaceHeadersAsync())) headers.set(name, value)
   const response = await fetch('/api/assistant/' + path, { ...options, headers })
   if (!response.ok) {
     const body: { detail?: unknown } = await response.json().catch(() => ({}))

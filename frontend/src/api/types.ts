@@ -292,3 +292,186 @@ export interface KnowledgeCitation {
   excerpt: string
   quote?: string
 }
+
+export type VisionProvider = 'gemini' | 'openai_compatible'
+
+export interface VisionModelConfig {
+  provider: VisionProvider
+  api_key: string
+  model?: string
+  base_url?: string
+}
+
+export type ReconcileMode = 'patch' | 'full_snapshot'
+export type HoldingDiffAction = 'create' | 'update' | 'delete' | 'noop'
+
+export interface HoldingDiffItem {
+  item_id: string
+  action: HoldingDiffAction
+  holding_id?: number | null
+  type: AssetType
+  code: string
+  name?: string | null
+  holding_amount?: number | null
+  yield_rate?: number | null
+  shares?: number | null
+  cost_price?: number | null
+  buy_date?: string | null
+  before?: Record<string, unknown> | null
+  changes: string[]
+  reason: string
+  confidence: number
+  selected: boolean
+}
+
+export interface ReconcilePreviewRequest {
+  instruction: string
+  images: string[]
+  reconcile_mode: ReconcileMode
+  vision?: VisionModelConfig | null
+}
+
+export interface ReconcilePreviewResponse {
+  parser_used: string
+  reconcile_mode: ReconcileMode
+  summary: Record<string, number>
+  items: HoldingDiffItem[]
+  warnings: string[]
+  unmatched: string[]
+}
+
+export interface ReconcileApplyOperation {
+  action: 'create' | 'update' | 'delete'
+  holding_id?: number | null
+  type: AssetType
+  code: string
+  name?: string | null
+  holding_amount?: number | null
+  yield_rate?: number | null
+  shares?: number | null
+  cost_price?: number | null
+  buy_date?: string | null
+}
+
+export interface ReconcileApplyResponse {
+  created: number
+  updated: number
+  deleted: number
+  total_holdings: number
+}
+
+export interface CheckupItem {
+  key: string
+  title: string
+  status: 'pass' | 'warn' | 'fail'
+  detail: string
+  latency_ms?: number | null
+}
+
+export interface CheckupSuggestion {
+  severity: 'high' | 'medium' | 'low'
+  category: 'bug' | 'data' | 'optimization' | 'risk'
+  title: string
+  detail: string
+  action_hint: string
+}
+
+export interface DailyCheckupResponse {
+  checked_at: string
+  overall_status: 'healthy' | 'warning' | 'error'
+  score: number
+  summary: {
+    total_holdings: number
+    stocks: number
+    funds: number
+    valued_count: number
+    unvalued_count: number
+    stale_funds: number
+    ledger_issues: number
+    market_indices_ok: number
+    market_indices_total: number
+    total_assets?: number | null
+    total_profit?: number | null
+    quote_refresh_ms: number
+  }
+  checks: CheckupItem[]
+  suggestions: CheckupSuggestion[]
+}
+
+export interface RagModelConfig {
+  provider: VisionProvider
+  api_key: string
+  chat_model?: string
+  embedding_model?: string
+  base_url?: string
+  embedding_base_url?: string
+  enable_embeddings?: boolean
+}
+
+export interface RagDocumentItem {
+  id: string
+  title: string
+  filename: string
+  digest: string
+  char_count: number
+  chunk_count: number
+  preview?: string
+  created_at?: string | null
+  updated_at?: string | null
+}
+
+export interface RagDocumentsResponse {
+  stats: {
+    total_documents: number
+    total_chunks: number
+    total_chars: number
+  }
+  documents: RagDocumentItem[]
+}
+
+export interface RagChunkItem {
+  id: number
+  ordinal: number
+  heading: string
+  start_line: number
+  end_line: number
+  content: string
+  char_count: number
+  term_count: number
+}
+
+export interface RagSearchHit {
+  id: number
+  chunk_id: number
+  document_id: string
+  title: string
+  filename: string
+  heading: string
+  ordinal: number
+  start_line: number
+  end_line: number
+  excerpt: string
+  lexical_score: number
+  semantic_score?: number | null
+  combined_score: number
+  matched_terms: string[]
+}
+
+export interface RagSearchResponse {
+  strategy: string
+  total_chunks: number
+  latency_ms: number
+  hits: RagSearchHit[]
+  warnings: string[]
+}
+
+export interface RagAskResponse {
+  answer: string
+  citations: KnowledgeCitation[]
+  hits: RagSearchHit[]
+  mode: 'llm' | 'extractive'
+  strategy: string
+  portfolio_attached: boolean
+  latency_ms: number
+  warnings: string[]
+}

@@ -5,6 +5,8 @@ import type {
   Transaction, TransactionFilters, TransactionInput, TransactionReversal, TransactionReversalAudit, WatchItem, WatchRecord,
 } from './types'
 
+import { FIREBASE_AUTH_ENABLED } from '../authMode'
+
 const api = axios.create({
   baseURL: '/api',
   timeout: 30000,
@@ -20,12 +22,28 @@ export function workspaceHeaders() {
   return workspaceSession ? { 'X-Workspace-Session': workspaceSession } : undefined
 }
 
+export async function workspaceHeadersAsync(): Promise<Record<string, string>> {
+  const headers: Record<string, string> = {}
+  if (workspaceSession) headers['X-Workspace-Session'] = workspaceSession
+  if (FIREBASE_AUTH_ENABLED) {
+    const { getFirebaseIdToken } = await import('../firebase')
+    const token = await getFirebaseIdToken()
+    if (token) headers.Authorization = `Bearer ${token}`
+  }
+  return headers
+}
+
 export function createMcpToken() {
   return api.post<{ token: string; expires_at: number }>('/mcp/token')
 }
 
-api.interceptors.request.use((config) => {
+api.interceptors.request.use(async (config) => {
   if (workspaceSession) config.headers.set('X-Workspace-Session', workspaceSession)
+  if (FIREBASE_AUTH_ENABLED) {
+    const { getFirebaseIdToken } = await import('../firebase')
+    const token = await getFirebaseIdToken()
+    if (token) config.headers.set('Authorization', `Bearer ${token}`)
+  }
   return config
 })
 
@@ -143,4 +161,45 @@ export const knowledgeApi = {
   create: (data: KnowledgeDocumentInput) => api.post<KnowledgeDocumentSummary>(documentsPath, data),
   update: (id: string, data: KnowledgeDocumentInput) => api.put<KnowledgeDocumentSummary>(`${documentsPath}/${id}`, data),
   remove: (id: string) => api.delete(`${documentsPath}/${id}`),
+}
+
+// 半自动化持仓同步与每日体检
+export const automationApi = {
+  previewReconcile: (payload: import('./types').ReconcilePreviewRequest) =>
+    api.post<import('./types').ReconcilePreviewResponse>('/automation/portfolio/preview', payload, { timeout: 60000 }),
+  applyReconcile: (operations: import('./types').ReconcileApplyOperation[]) =>
+    api.post<import('./types').ReconcileApplyResponse>('/automation/portfolio/apply', { operations }),
+  checkup: () =>
+    api.post<import('./types').DailyCheckupResponse>('/automation/checkup', undefined, { timeout: 60000 }),
+}
+
+// RAG 投研知识库
+export const ragApi = {
+  listDocuments: (signal?: AbortSignal) =>
+    api.get<import('./types').RagDocumentsResponse>('/rag/documents', { signal }),
+  getChunks: (documentId: string, signal?: AbortSignal) =>
+    api.get<import('./types').RagChunkItem[]>(`/rag/documents/${documentId}/chunks`, { signal }),
+  upload: (file: File, title?: string) => {
+    const form = new FormData()
+    form.append('file', file)
+    if (title?.trim()) form.append('title', title.trim())
+    return api.post<{ document: import('./types').RagDocumentItem; warnings: string[] }>('/rag/upload', form, {
+      timeout: 60000,
+    })
+  },
+  archivePortfolio: () =>
+    api.post<{ document: import('./types').RagDocumentItem }>('/rag/archive-portfolio', undefined, { timeout: 60000 }),
+  search: (payload: {
+    question: string
+    top_k?: number
+    document_id?: string | null
+    model?: import('./types').RagModelConfig | null
+  }) => api.post<import('./types').RagSearchResponse>('/rag/search', payload, { timeout: 60000 }),
+  ask: (payload: {
+    question: string
+    top_k?: number
+    document_id?: string | null
+    include_portfolio?: boolean
+    model?: import('./types').RagModelConfig | null
+  }) => api.post<import('./types').RagAskResponse>('/rag/ask', payload, { timeout: 60000 }),
 }

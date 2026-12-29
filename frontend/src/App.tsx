@@ -13,7 +13,9 @@ import {
 } from '@ant-design/icons'
 import { useWorkspace } from './context/WorkspaceContext'
 import { workspaceHeaders } from './api/client'
+import { FIREBASE_AUTH_ENABLED } from './authMode'
 import MarketTickerBar from './components/MarketTickerBar'
+import type { LoginMode } from './components/WorkspaceLogin'
 import { NAV_ITEMS } from './app/workspaceNavigation'
 import { useWorkspaceAccess } from './app/useWorkspaceAccess'
 
@@ -21,6 +23,15 @@ dayjs.locale('zh-cn')
 
 const AnalysisDrawer = lazy(() => import('./components/AnalysisDrawer'))
 const QuickTradeModal = lazy(() => import('./components/QuickTradeModal'))
+const WorkspaceLogin = lazy(() => import('./components/WorkspaceLogin'))
+
+function detectEmbeddedWebview(): boolean {
+  try {
+    return window.self !== window.top
+  } catch {
+    return true
+  }
+}
 
 function getMarketStatus() {
   const now = new Date()
@@ -51,10 +62,69 @@ function ThemeIcon({ isDark }: { isDark: boolean }) {
 }
 
 export default function App() {
-  const { access, tradeRetryScope } = useWorkspaceAccess()
+  const { access, tradeRetryScope, user } = useWorkspaceAccess()
   const [logoutError, setLogoutError] = useState('')
+  const [loginModalMode, setLoginModalMode] = useState<LoginMode | null>(null)
+  const [signInPending, setSignInPending] = useState(false)
+  const [signInError, setSignInError] = useState('')
+  const [verifyMessage, setVerifyMessage] = useState('')
+  const [verifyPending, setVerifyPending] = useState(false)
+  const [showStandaloneLink, setShowStandaloneLink] = useState(() => FIREBASE_AUTH_ENABLED && detectEmbeddedWebview())
+
+  async function handleSignIn() {
+    if (!FIREBASE_AUTH_ENABLED || signInPending) return
+    setSignInPending(true)
+    setSignInError('')
+    try {
+      const { signInWithGoogle } = await import('./firebase')
+      const result = await signInWithGoogle()
+      if (result.showStandaloneLink) setShowStandaloneLink(true)
+      if (result.error) setSignInError(result.error)
+    } finally {
+      setSignInPending(false)
+    }
+  }
+
+  async function handleResendVerify() {
+    if (!FIREBASE_AUTH_ENABLED || verifyPending) return
+    setVerifyPending(true)
+    try {
+      const { resendVerificationEmail } = await import('./firebase')
+      const res = await resendVerificationEmail()
+      setVerifyMessage(res.message)
+    } finally {
+      setVerifyPending(false)
+    }
+  }
+
+  async function handleRefreshVerified() {
+    if (!FIREBASE_AUTH_ENABLED || verifyPending) return
+    setVerifyPending(true)
+    try {
+      const { refreshCurrentUserToken } = await import('./firebase')
+      const verified = await refreshCurrentUserToken()
+      if (verified) {
+        window.location.reload()
+      } else {
+        setVerifyMessage('邮箱尚未完成验证，请先点击收件箱中的验证链接后再刷新。')
+      }
+    } finally {
+      setVerifyPending(false)
+    }
+  }
 
   async function signOut() {
+    if (FIREBASE_AUTH_ENABLED) {
+      try {
+        const { signOutGoogle } = await import('./firebase')
+        await signOutGoogle()
+        window.location.replace('/')
+        return
+      } catch {
+        setLogoutError('暂时无法退出，请重试。')
+        return
+      }
+    }
     try {
       const response = await fetch('/api/logout', { method: 'POST', headers: workspaceHeaders() })
       if ([204, 401, 403].includes(response.status)) {
@@ -172,6 +242,11 @@ export default function App() {
             </div>
 
             <Space size={10} className="app-topbar-actions">
+              {access === 'member' && user && (
+                <span style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>
+                  {user.displayName || user.email || '已登录'}
+                </span>
+              )}
               {access === 'member' && <Button onClick={() => void signOut()}>退出登录</Button>}
               {access === 'member' && <>
                 <Tooltip title={privacyMode ? '显示真实资产金额' : '隐私模式：隐藏金额（保留涨跌幅）'}>
@@ -221,16 +296,62 @@ export default function App() {
 
           <main className={`app-content${activeNav.path === '/portfolio-assistant' && access === 'member' ? ' app-content-chat' : ''}`}>
             {access === 'member' && logoutError && <Alert type="error" message={logoutError} />}
-            {access === 'loading' && <Spin aria-label="正在检查访问权限" />}
-            {access === 'guest' && (
+            {access === 'member' && FIREBASE_AUTH_ENABLED && user && user.email && user.emailVerified === false && (
               <Alert
                 showIcon
                 type="info"
-                message="登录后使用工作台"
-                description="持仓、交易、自选和 AI小助手需要登录后使用。"
-                action={<a className="workspace-cover-link"
-                  href={`/?action=login&next=${encodeURIComponent(activeNav.path)}`}>前往登录</a>}
+                style={{ marginBottom: 12 }}
+                message={`验证邮件已发往 ${user.email}`}
+                description={verifyMessage || '请前往邮箱点击验证链接以确认账号归属；验证完成后点击右侧「已验证，刷新」即可同步已导入的历史数据（如有）。'}
+                action={
+                  <Space size="small">
+                    <Button size="small" loading={verifyPending} onClick={() => void handleResendVerify()}>重发验证邮件</Button>
+                    <Button size="small" type="primary" loading={verifyPending} onClick={() => void handleRefreshVerified()}>已验证，刷新</Button>
+                  </Space>
+                }
               />
+            )}
+            {access === 'loading' && <Spin aria-label="正在检查访问权限" />}
+            {access === 'guest' && (
+              FIREBASE_AUTH_ENABLED ? (
+                <Space direction="vertical" size="middle" style={{ width: '100%' }}>
+                  <Alert
+                    showIcon
+                    type="info"
+                    message="登录或注册个人工作台"
+                    description="支持邮箱密码注册/登录与 Google 账号一键登录，持仓、交易、自选和 AI 小助手按账号独立隔离并持久化保存。"
+                    action={
+                      <Space wrap>
+                        <Button type="primary" onClick={() => setLoginModalMode('account')}>邮箱登录</Button>
+                        <Button onClick={() => setLoginModalMode('register')}>邮箱注册</Button>
+                        <Button loading={signInPending} onClick={() => void handleSignIn()}>Google 登录</Button>
+                      </Space>
+                    }
+                  />
+                  {signInError && <Alert showIcon type="error" message={signInError} />}
+                  {showStandaloneLink && (
+                    <Alert
+                      showIcon
+                      type="warning"
+                      message="若 Google 弹窗被拦截或处于内嵌预览窗口"
+                      description={
+                        <a href={window.location.href} target="_blank" rel="noopener noreferrer">
+                          Open in Browser to Sign In（在新浏览器标签页打开并登录）
+                        </a>
+                      }
+                    />
+                  )}
+                </Space>
+              ) : (
+                <Alert
+                  showIcon
+                  type="info"
+                  message="登录后使用工作台"
+                  description="持仓、交易、自选、投研知识库和 AI小助手需要登录后使用。"
+                  action={<a className="workspace-cover-link"
+                    href={`/?action=login&next=${encodeURIComponent(activeNav.path)}`}>前往登录</a>}
+                />
+              )
             )}
             {access === 'error' && <Alert showIcon type="error" message="暂时无法检查访问权限，请刷新重试。" />}
             {access === 'member' && (
@@ -248,6 +369,13 @@ export default function App() {
         <Suspense fallback={null}>
           {drawerTarget && <AnalysisDrawer />}
           {access === 'member' && <QuickTradeModal key={tradeRetryScope} retryScope={tradeRetryScope} />}
+          {loginModalMode && (
+            <WorkspaceLogin
+              initialMode={loginModalMode}
+              onClose={() => setLoginModalMode(null)}
+              onSuccess={() => setLoginModalMode(null)}
+            />
+          )}
         </Suspense>
       </div>
     </ConfigProvider>

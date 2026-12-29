@@ -9,7 +9,7 @@ from threading import Lock
 QUERY_PREFIX = "为这个句子生成表示以用于检索相关文章："
 _lock = Lock()
 _passages = OrderedDict()
-CACHE_SIZE = 4096
+CACHE_SIZE = max(64, min(4096, int(os.getenv("RAG_EMBED_CACHE_MAX", "512"))))
 
 
 @lru_cache(maxsize=1)

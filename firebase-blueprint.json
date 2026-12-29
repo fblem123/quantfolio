@@ -1,0 +1,91 @@
+{
+  "entities": {
+    "UserWorkspaceProfile": {
+      "title": "User Workspace Profile",
+      "description": "Private per-user QuantFolio workspace profile and sync metadata",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the workspace owner",
+          "maxLength": 128
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Display name from Google Sign-In",
+          "maxLength": 100
+        },
+        "photoURL": {
+          "type": "string",
+          "description": "Avatar URL from Google Sign-In",
+          "maxLength": 2048
+        },
+        "email": {
+          "type": "string",
+          "description": "Owner email address (private, owner-only)",
+          "maxLength": 320
+        },
+        "holdingCount": {
+          "type": "number",
+          "description": "Count of portfolio holdings synced to Firestore"
+        },
+        "transactionCount": {
+          "type": "number",
+          "description": "Count of ledger transactions synced to Firestore"
+        },
+        "watchlistCount": {
+          "type": "number",
+          "description": "Count of watchlist items synced to Firestore"
+        },
+        "createdAt": {
+          "type": "string",
+          "description": "ISO-8601 UTC timestamp when workspace was created",
+          "maxLength": 64
+        },
+        "updatedAt": {
+          "type": "string",
+          "description": "ISO-8601 UTC timestamp of last profile or workspace sync",
+          "maxLength": 64
+        }
+      },
+      "required": ["uid", "createdAt", "updatedAt"]
+    },
+    "WorkspaceTableSnapshot": {
+      "title": "Workspace Table Snapshot",
+      "description": "Server-managed serialized snapshot of a single QuantFolio ledger table for durable Cloud Run persistence",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Owner UID",
+          "maxLength": 128
+        },
+        "table": {
+          "type": "string",
+          "description": "Ledger table name",
+          "maxLength": 64
+        },
+        "rows": {
+          "type": "array",
+          "description": "Serialized table rows"
+        },
+        "updatedAt": {
+          "type": "string",
+          "description": "ISO-8601 UTC timestamp of last write",
+          "maxLength": 64
+        }
+      },
+      "required": ["uid", "table", "rows", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": "UserWorkspaceProfile",
+      "description": "Private owner-only workspace profile document"
+    },
+    "/users/{userId}/tables/{tableName}": {
+      "schema": "WorkspaceTableSnapshot",
+      "description": "Server-managed durable snapshots of per-user QuantFolio SQLite tables (owner read-only from client)"
+    }
+  }
+}

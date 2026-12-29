@@ -11,7 +11,7 @@ from fastapi.responses import JSONResponse, RedirectResponse
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
 
-from database import WORKSPACE_ISOLATION, workspace_id
+from database import FIREBASE_AUTH_MODE, WORKSPACE_ISOLATION, workspace_id
 from features.workspace import repository
 from features.workspace.accounts import bootstrap_identity, process_credentials
 from features.workspace.session import session_key, sign
@@ -125,7 +125,65 @@ class WorkspaceScope:
         self.app = app
 
     async def __call__(self, scope, receive, send):
-        if not WORKSPACE_ISOLATION or scope["type"] != "http" or not scope["path"].startswith("/api/"):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        if FIREBASE_AUTH_MODE:
+            path = scope["path"]
+            if path.startswith("/internal"):
+                response = JSONResponse({"detail": "Not Found"}, status_code=404)
+                return await response(scope, receive, send)
+            if not path.startswith("/api/"):
+                return await self.app(scope, receive, send)
+            if path == "/api/logout":
+                return await self.app(scope, receive, send)
+            from integrations.firebase_store import (
+                hydrate_workspace,
+                persist_workspace,
+                resolve_workspace_id,
+                verify_bearer_token,
+            )
+
+            request = Request(scope)
+            claims = await run_in_threadpool(verify_bearer_token, request.headers.get("authorization"))
+            if not claims:
+                response = JSONResponse({"detail": "请先登录个人工作台。"}, status_code=401)
+                return await response(scope, receive, send)
+            uid = claims["uid"]
+            ws_id, is_shared = await run_in_threadpool(resolve_workspace_id, uid, claims)
+            await run_in_threadpool(hydrate_workspace, ws_id, is_shared=is_shared)
+            scope["firebase_user"] = claims
+            scope["workspace_resolved_id"] = ws_id
+            scope["workspace_shared"] = is_shared
+            scope["workspace_nonce"] = ws_id
+            scope["telemetry_actor"] = f"firebase:{uid[:16]}"
+            token = workspace_id.set(ws_id)
+            is_mutation = scope.get("method") in {"POST", "PUT", "PATCH", "DELETE"}
+            skip_auto_persist = path in {
+                "/api/workspace/sync/import",
+                "/api/automation/portfolio/preview",
+                "/api/automation/checkup",
+                "/api/rag/search",
+                "/api/rag/ask",
+            }
+            response_status = 500
+            persisted = False
+
+            async def send_with_persist(message):
+                nonlocal response_status, persisted
+                if message["type"] == "http.response.start":
+                    response_status = message.get("status", 500)
+                elif message["type"] == "http.response.body" and not message.get("more_body", False):
+                    if is_mutation and not skip_auto_persist and response_status < 400 and not persisted:
+                        persisted = True
+                        await run_in_threadpool(persist_workspace, ws_id, claims, is_shared=is_shared)
+                await send(message)
+
+            try:
+                await self.app(scope, receive, send_with_persist)
+            finally:
+                workspace_id.reset(token)
+            return
+        if not WORKSPACE_ISOLATION or not scope["path"].startswith("/api/"):
             return await self.app(scope, receive, send)
         request = Request(scope)
         identity = await run_in_threadpool(session_identity, request)

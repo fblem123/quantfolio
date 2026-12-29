@@ -14,6 +14,7 @@ _DEFAULT_DB_PATH = os.path.join(_DEFAULT_DATA_DIR, "investment.db").replace("\\"
 DATABASE_URL = os.getenv("DATABASE_URL", f"sqlite:///{_DEFAULT_DB_PATH}")
 ACCOUNT_LEDGER_SCHEMA = "frontend_ledger"
 WORKSPACE_ISOLATION = os.getenv("WORKSPACE_ISOLATION", "false").lower() == "true"
+FIREBASE_AUTH_MODE = os.getenv("FIREBASE_AUTH_MODE", "false").lower() == "true"
 workspace_id = ContextVar("workspace_id", default=None)
 
 connect_args = {"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {}
@@ -26,6 +27,12 @@ class Base(DeclarativeBase):
 
 
 def workspace_session():
+    if FIREBASE_AUTH_MODE:
+        from integrations.firebase_store import get_user_session
+        identity = workspace_id.get()
+        if identity is None:
+            raise RuntimeError("Firebase workspace identity is required")
+        return get_user_session(identity)
     if not WORKSPACE_ISOLATION:
         return SessionLocal()
     identity = workspace_id.get()
@@ -67,6 +74,9 @@ async def read_rows(statement):
 
 
 def check_database():
+    if FIREBASE_AUTH_MODE:
+        from integrations.firebase_store import check_firestore
+        return check_firestore()
     try:
         with engine.connect() as conn:
             return conn.scalar(text("SELECT 1")) == 1
@@ -75,7 +85,13 @@ def check_database():
 
 
 def init_db():
-    os.makedirs(_DEFAULT_DATA_DIR, exist_ok=True)
+    if FIREBASE_AUTH_MODE:
+        import models  # noqa: F401
+        from integrations.firebase_store import ensure_firebase
+        ensure_firebase()
+        return
+    if DATABASE_URL == f"sqlite:///{_DEFAULT_DB_PATH}":
+        os.makedirs(_DEFAULT_DATA_DIR, exist_ok=True)
     import models  # noqa: F401
     if WORKSPACE_ISOLATION:
         if engine.dialect.name != "postgresql":

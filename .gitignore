@@ -34,3 +34,5 @@ frontend/dist/
 .venv-mcp/
 .venv-review/
 artifacts/
+/vendor/
+/reports/

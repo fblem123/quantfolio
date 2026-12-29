@@ -26,6 +26,7 @@ import {
   EyeInvisibleOutlined,
   ThunderboltOutlined,
   FileAddOutlined,
+  RobotOutlined,
 } from '@ant-design/icons'
 import { apiErrorMessage, portfolioApi } from '../api/client'
 import { useWorkspace } from '../context/WorkspaceContext'
@@ -34,6 +35,7 @@ import AssetAutoComplete from '../components/AssetAutoComplete'
 import FundPeriodDialog from '../components/FundPeriodDialog'
 import FundCards from '../components/portfolio/FundCards'
 import HoldingsTable from '../components/portfolio/HoldingsTable'
+import SmartSyncModal from '../components/portfolio/SmartSyncModal'
 import StockDayDialog from '../components/portfolio/StockDayDialog'
 import { usePortfolioData } from '../components/portfolio/usePortfolioData'
 
@@ -47,6 +49,7 @@ export default function Portfolio() {
   const [seeding, setSeeding] = useState(false)
   const [tabFilter, setTabFilter] = useState('all')
   const [modalOpen, setModalOpen] = useState(false)
+  const [smartSyncOpen, setSmartSyncOpen] = useState(false)
   const [stockDay, setStockDay] = useState<Holding | null>(null)
   const [fundPeriod, setFundPeriod] = useState<{ holding: Holding; open: boolean }>()
   const closeFundPeriod = () => setFundPeriod((current) => current && { ...current, open: false })
@@ -489,6 +492,14 @@ export default function Portfolio() {
               </div>
             </Upload>
 
+            <div className="onboarding-card" onClick={() => setSmartSyncOpen(true)}>
+              <RobotOutlined style={{ fontSize: 20, color: 'var(--brand-primary)' }} />
+              <div style={{ fontWeight: 600, fontSize: 14 }}>指令 / 截图智能同步</div>
+              <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                输入一句中文指令、粘贴券商表格或上传持仓截图，预览差异后一键同步
+              </div>
+            </div>
+
             <div className="onboarding-card" onClick={seeding ? undefined : handleSeedDemo}>
               <ThunderboltOutlined style={{ fontSize: 20, color: '#f59e0b' }} />
               <div style={{ fontWeight: 600, fontSize: 14 }}>
@@ -517,6 +528,9 @@ export default function Portfolio() {
             </Space>
 
             <Space wrap>
+              <Button icon={<RobotOutlined />} onClick={() => setSmartSyncOpen(true)}>
+                智能同步
+              </Button>
               <Upload
                 accept=".csv"
                 beforeUpload={(f) => {
@@ -560,6 +574,11 @@ export default function Portfolio() {
       {fundPeriod && <FundPeriodDialog key={fundPeriod.holding.id} holding={fundPeriod.holding}
         open={fundPeriod.open} onClose={closeFundPeriod}
         onSaved={() => { closeFundPeriod(); void load() }} />}
+      <SmartSyncModal
+        open={smartSyncOpen}
+        onClose={() => setSmartSyncOpen(false)}
+        onApplied={() => void load()}
+      />
 
       {/* 新增 / 编辑持仓弹窗 */}
       <Modal
