@@ -13,7 +13,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, StringConstraints
 from sqlalchemy.exc import SQLAlchemyError
 
-from database import WORKSPACE_ISOLATION, workspace_id
+from database import FIREBASE_AUTH_MODE, WORKSPACE_ISOLATION, workspace_id
 from features.assistant.history_repository import conversation_turns, list_conversations, save_turn
 from features.assistant.service import answer
 from shared.generation import ModelBudgetError, ModelError
@@ -50,7 +50,7 @@ def _sign(token, payload):
 
 
 def require_owner(request: Request):
-    if WORKSPACE_ISOLATION:
+    if WORKSPACE_ISOLATION or FIREBASE_AUTH_MODE:
         if identity := workspace_id.get():
             return identity
         raise HTTPException(401, "请先登录个人工作台。")
@@ -82,7 +82,7 @@ def status(request: Request, response: Response):
         authenticated = False
     result = {
         "model_configured": request.app.state.assistant_model is not None,
-        "session_configured": WORKSPACE_ISOLATION or _owner_token() is not None,
+        "session_configured": WORKSPACE_ISOLATION or FIREBASE_AUTH_MODE or _owner_token() is not None,
         "authenticated": authenticated,
     }
     if authenticated and not result["model_configured"] and getattr(request.app.state, "assistant_config_error", None):
@@ -94,7 +94,7 @@ def status(request: Request, response: Response):
 
 @router.post("/session", status_code=204)
 async def create_session(request: Request):
-    if WORKSPACE_ISOLATION:
+    if WORKSPACE_ISOLATION or FIREBASE_AUTH_MODE:
         require_owner(request)
         return Response(status_code=204, headers={"Cache-Control": "no-store"})
     token = _owner_token()

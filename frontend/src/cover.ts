@@ -1,10 +1,11 @@
+import { FIREBASE_AUTH_ENABLED } from './authMode'
 import { readWorkspaceAccess } from './app/workspaceAccess'
 import './app/coverMotion'
 import './app/recoverStaleAssets'
 
 const params = new URLSearchParams(window.location.search)
 const requested = params.get('next') ?? ''
-const destination = /^\/(portfolio|watchlist|strategy|transactions|portfolio-assistant)$/.test(requested)
+const destination = /^\/(portfolio|watchlist|strategy|transactions|knowledge|portfolio-assistant|automation)$/.test(requested)
   ? requested : '/portfolio'
 const authLinks = document.querySelectorAll<HTMLAnchorElement>('[data-auth]')
 const workspaceLinks = document.querySelectorAll<HTMLAnchorElement>('[data-workspace]')
@@ -65,10 +66,19 @@ async function checkAccess() {
   }
 }
 
+if (FIREBASE_AUTH_ENABLED) {
+  void Promise.all([import('firebase/auth'), import('./firebase')]).then(([{ onAuthStateChanged }, { auth }]) => {
+    onAuthStateChanged(auth, () => {
+      void checkAccess()
+    })
+  })
+} else {
+  void checkAccess()
+}
+
 window.addEventListener('pageshow', (event) => {
   if (event.persisted) void checkAccess()
 })
 
-void checkAccess()
 const action = params.get('action')
 if (action === 'login' || action === 'register') void showForm(action === 'login' ? 'account' : 'register')

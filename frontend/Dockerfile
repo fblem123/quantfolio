@@ -6,6 +6,8 @@ COPY package.json package-lock.json .
 RUN npm ci
 
 COPY . .
+ARG VITE_FIREBASE_AUTH=false
+ENV VITE_FIREBASE_AUTH=${VITE_FIREBASE_AUTH}
 RUN npm run build
 
 FROM nginx:alpine
