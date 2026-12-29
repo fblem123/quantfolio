@@ -17,7 +17,7 @@ import {
   Segmented,
 } from 'antd'
 import dayjs from 'dayjs'
-const ReactECharts = lazy(() => import('echarts-for-react'))
+const ReactECharts = lazy(() => import('../components/EChartView'))
 import {
   PlusOutlined,
   DownloadOutlined,

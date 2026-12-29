@@ -8,7 +8,7 @@ type Analysis = (
 import { lazy, Suspense, useEffect, useState, useMemo, useRef } from 'react'
 import { Alert, Drawer, Spin, Tag, Table, Empty, message, Button, Space, Segmented } from 'antd'
 import { StarOutlined, PlusCircleOutlined } from '@ant-design/icons'
-const ReactECharts = lazy(() => import('echarts-for-react'))
+const ReactECharts = lazy(() => import('./EChartView'))
 import { apiErrorMessage, watchApi } from '../api/client'
 import { useWorkspace } from '../context/WorkspaceContext'
 import { ChangePill, DayRangeBar } from './Formatters'

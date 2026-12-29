@@ -1,593 +1,80 @@
 """Hybrid portfolio parser: zero-key Chinese instruction/table rules + BYOK multimodal Vision LLM."""
 from __future__ import annotations
 
-import asyncio
-import base64
-import csv
-import io
-import ipaddress
-import json
 import logging
-import math
 import re
-import socket
-from datetime import datetime
 from typing import Any
-from urllib.parse import urlsplit
-
-import aiohttp
 
 from features.automation.schemas import (
     HoldingDiffItem,
     ReconcilePreviewRequest,
     ReconcilePreviewResponse,
-    VisionModelConfig,
+)
+from features.automation.text_parser import (
+    _ADD_KEYWORDS,
+    _CODE_TOKEN_RE,
+    _DELETE_KEYWORDS,
+    _FUND_HINTS,
+    _REDUCE_KEYWORDS,
+    _SET_KEYWORDS,
+    _STOCK_HINTS,
+    _clean_name_text,
+    _extract_nl_fields,
+    _looks_like_delimited_table,
+    _match_existing_holding,
+    _parse_delimited_table,
+    _parse_nl_clauses,
+    _safe_date,
+    _safe_float,
+)
+from features.automation.vision_parser import (
+    MAX_IMAGE_BYTES,
+    _DATA_URL_RE,
+    _GEMINI_MODEL_RE,
+    _build_vision_prompt,
+    _decode_image,
+    _extract_json_block,
+    _is_forbidden_ip,
+    _parse_with_vision_llm,
+    validate_vision_endpoint,
 )
 from integrations.market.client import search_fund, search_stock
-from shared.assets.codes import classify_asset_code, normalize_fund_code, normalize_stock_code
+from shared.assets.codes import classify_asset_code
 from shared.errors import ApplicationError
 
 logger = logging.getLogger(__name__)
 
-MAX_IMAGE_BYTES = 4 * 1024 * 1024
-_GEMINI_MODEL_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
-_DATA_URL_RE = re.compile(r"^data:(image/(?:png|jpeg|jpg|webp));base64,([A-Za-z0-9+/=\s]+)$", re.IGNORECASE)
-_CODE_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])((?:sh|sz|bj)\d{6}|\d{6}(?:\.(?:sh|sz|bj|of))?)(?![A-Za-z0-9])", re.IGNORECASE)
-
-_DELETE_KEYWORDS = ("清仓", "全部卖出", "卖完", "全部赎回", "删除", "移除", "清掉")
-_ADD_KEYWORDS = ("加仓", "增持", "补仓", "定投", "申购")
-_REDUCE_KEYWORDS = ("减仓", "减持", "赎回", "卖出")
-_SET_KEYWORDS = ("新增", "添加", "建仓", "改为", "改成", "更新", "设为", "调整为", "修改为", "修改", "持有", "持仓")
-_STOCK_HINTS = ("股", "股票", "股价", "成本价", "成本", "均价", "etf", "sh", "sz", "bj")
-_FUND_HINTS = ("基金", "净值", "收益率", "持有金额", "持仓金额", "联接", "混合", "指数", "债券", "qdii", "lof", "货币")
-
-
-def _safe_float(value: Any) -> float | None:
-    if value is None or value == "":
-        return None
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, (int, float)):
-        f = float(value)
-        return round(f, 6) if math.isfinite(f) else None
-    text = str(value).strip().replace(",", "").replace("¥", "").replace("￥", "").replace("元", "")
-    if not text:
-        return None
-    mult = 1.0
-    if text.endswith("万"):
-        mult = 10000.0
-        text = text[:-1].strip()
-    if text.endswith("%"):
-        text = text[:-1].strip()
-    try:
-        f = float(text) * mult
-    except ValueError:
-        return None
-    return round(f, 6) if math.isfinite(f) else None
-
-
-def _safe_date(value: Any) -> str | None:
-    if not value:
-        return None
-    text = str(value).strip()
-    for fmt in ("%Y-%m-%d", "%Y/%m/%d", "%Y.%m.%d"):
-        try:
-            return datetime.strptime(text[:10], fmt).strftime("%Y-%m-%d")
-        except ValueError:
-            continue
-    return None
-
-
-def _clean_name_text(text: str) -> str:
-    return re.sub(r"[\s\(\)（）【】\[\]·\-—_]+", "", (text or "").lower())
-
-
-def _is_forbidden_ip(ip_str: str) -> bool:
-    try:
-        addr = ipaddress.ip_address(ip_str)
-    except ValueError:
-        return True
-    return (
-        addr.is_private
-        or addr.is_loopback
-        or addr.is_link_local
-        or addr.is_multicast
-        or addr.is_reserved
-        or addr.is_unspecified
-    )
-
-
-def validate_vision_endpoint(url: str) -> str:
-    """Validate user-provided vision API URL and reject SSRF targets (private/loopback/metadata IPs)."""
-    try:
-        parsed = urlsplit(url.strip())
-    except ValueError:
-        raise ApplicationError(422, "视觉模型接口 URL 格式无效。") from None
-    if parsed.scheme != "https" or not parsed.hostname:
-        raise ApplicationError(422, "视觉模型接口仅支持 HTTPS 地址。")
-    if parsed.username or parsed.password or parsed.fragment:
-        raise ApplicationError(422, "视觉模型接口 URL 不能包含账号密码或片段。")
-    host = parsed.hostname.lower().rstrip(".")
-    if host in {"localhost", "metadata.google.internal", "metadata"} or host.endswith((".local", ".internal")):
-        raise ApplicationError(422, "不允许访问内网或本机地址。")
-    try:
-        ipaddress.ip_address(host)
-        if _is_forbidden_ip(host):
-            raise ApplicationError(422, "不允许访问内网或保留 IP 地址。")
-    except ValueError:
-        try:
-            infos = socket.getaddrinfo(host, parsed.port or 443, type=socket.SOCK_STREAM)
-        except socket.gaierror:
-            raise ApplicationError(422, f"无法解析视觉模型域名：{host}") from None
-        if not infos:
-            raise ApplicationError(422, f"无法解析视觉模型域名：{host}")
-        for info in infos:
-            ip_str = info[4][0]
-            if _is_forbidden_ip(ip_str):
-                raise ApplicationError(422, "视觉模型域名解析到受限内网地址，已拒绝请求。")
-    return url.strip()
-
-
-def _decode_image(raw: str) -> tuple[str, str]:
-    """Return (mime_type, base64_payload) after validating format and size."""
-    text = (raw or "").strip()
-    m = _DATA_URL_RE.match(text)
-    if m:
-        mime = m.group(1).lower()
-        if mime == "image/jpg":
-            mime = "image/jpeg"
-        b64_data = re.sub(r"\s+", "", m.group(2))
-    else:
-        mime = "image/jpeg"
-        b64_data = re.sub(r"\s+", "", text)
-    try:
-        decoded = base64.b64decode(b64_data, validate=True)
-    except Exception:
-        raise ApplicationError(422, "截图数据不是有效的 Base64 图片格式。") from None
-    if len(decoded) == 0:
-        raise ApplicationError(422, "上传的截图为空。")
-    if len(decoded) > MAX_IMAGE_BYTES:
-        raise ApplicationError(413, "单张截图不能超过 4 MiB，请压缩后重试。")
-    return mime, b64_data
-
-
-def _match_existing_holding(
-    holdings: list[Any],
-    code: str | None = None,
-    asset_type: str | None = None,
-    name: str | None = None,
-    raw_clause: str = "",
-) -> Any | None:
-    if code:
-        raw_c = code.strip().lower()
-        stock_norm = normalize_stock_code(raw_c)
-        fund_norm = normalize_fund_code(raw_c)
-        digits = re.sub(r"\D", "", raw_c)
-        for h in holdings:
-            if asset_type and h.type != asset_type:
-                continue
-            hc = (h.code or "").strip().lower()
-            if hc in {raw_c, stock_norm, fund_norm} or (len(digits) == 6 and hc.endswith(digits)):
-                return h
-        # Fallback ignoring asset_type if code uniquely matches one holding
-        for h in holdings:
-            hc = (h.code or "").strip().lower()
-            if hc in {raw_c, stock_norm, fund_norm} or (len(digits) == 6 and hc.endswith(digits)):
-                return h
-
-    # Fuzzy match by name or raw clause text
-    candidates_text = [t for t in (name, raw_clause) if t]
-    for query in candidates_text:
-        q_clean = _clean_name_text(query)
-        if len(q_clean) < 2:
-            continue
-        best = None
-        best_score = 0
-        for h in holdings:
-            h_clean = _clean_name_text(h.name or "")
-            if not h_clean:
-                continue
-            if h_clean == q_clean:
-                return h
-            if h_clean in q_clean:
-                score = len(h_clean) * 3
-            elif q_clean in h_clean and len(q_clean) >= 2:
-                score = len(q_clean) * 2
-            else:
-                # Longest common contiguous substring
-                longest = 0
-                for start in range(len(q_clean)):
-                    for end in range(start + 3, len(q_clean) + 1):
-                        sub = q_clean[start:end]
-                        if sub in h_clean and (end - start) > longest:
-                            longest = end - start
-                score = longest if longest >= 3 else 0
-            if score > best_score:
-                best_score = score
-                best = h
-        if best is not None and best_score >= 4:
-            return best
-    return None
-
-
-def _looks_like_delimited_table(text: str) -> bool:
-    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-    if len(lines) < 1:
-        return False
-    tab_lines = sum(1 for ln in lines if "\t" in ln)
-    if tab_lines >= 1 and (tab_lines == len(lines) or len(lines) >= 2):
-        return True
-    first = lines[0].lower()
-    if any(sep in first for sep in (",", "|", "\t")) and any(k in first for k in ("code", "代码", "持有金额", "股数", "成本")):
-        return True
-    return False
-
-
-def _parse_delimited_table(text: str, holdings: list[Any]) -> tuple[list[dict[str, Any]], list[str]]:
-    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-    delimiter = "\t" if any("\t" in ln for ln in lines) else ("|" if any("|" in ln for ln in lines) else ",")
-    reader = csv.reader(io.StringIO("\n".join(lines)), delimiter=delimiter)
-    rows = [[cell.strip() for cell in r] for r in reader if any(cell.strip() for cell in r)]
-    if not rows:
-        return [], []
-
-    header_aliases = {
-        "type": {"type", "类型", "资产类型", "品种"},
-        "code": {"code", "代码", "证券代码", "基金代码", "股票代码"},
-        "name": {"name", "名称", "简称", "证券名称", "基金名称", "股票名称", "标的"},
-        "holding_amount": {"holding_amount", "持有金额", "持仓金额", "市值", "金额", "参考市值", "最新市值"},
-        "yield_rate": {"yield_rate", "持有收益率", "收益率", "盈亏率", "盈亏比例", "收益率(%)"},
-        "shares": {"shares", "股数", "持仓", "持仓数量", "持有股数", "当前持仓", "证券数量", "数量"},
-        "cost_price": {"cost_price", "成本价", "成本", "参考成本价", "持仓成本", "均价"},
-        "buy_date": {"buy_date", "买入日期", "建仓日期", "日期"},
-    }
-
-    col_map: dict[int, str] = {}
-    first_row = rows[0]
-    for idx, cell in enumerate(first_row):
-        norm = cell.lower().replace("（", "(").replace("）", ")").strip()
-        for field, aliases in header_aliases.items():
-            if norm in aliases or any(alias in norm for alias in aliases if len(alias) >= 2):
-                col_map[idx] = field
-                break
-
-    has_header = len(col_map) >= 2
-    data_rows = rows[1:] if has_header else rows
-    parsed: list[dict[str, Any]] = []
-    unmatched: list[str] = []
-
-    for row_idx, cells in enumerate(data_rows, start=2 if has_header else 1):
-        if has_header:
-            entry: dict[str, Any] = {"intent": "set", "confidence": 0.96, "note": f"表格第 {row_idx} 行"}
-            for idx, field in col_map.items():
-                if idx >= len(cells):
-                    continue
-                val = cells[idx]
-                if not val:
-                    continue
-                if field == "type":
-                    low = val.lower()
-                    if low in {"stock", "股票", "a股", "etf"}:
-                        entry["type"] = "stock"
-                    elif low in {"fund", "基金", "场外基金", "公募基金"}:
-                        entry["type"] = "fund"
-                elif field in {"code", "name"}:
-                    entry[field] = val
-                elif field == "buy_date":
-                    entry["buy_date"] = _safe_date(val)
-                else:
-                    entry[field] = _safe_float(val)
-            if entry.get("code") or entry.get("name"):
-                parsed.append(entry)
-            else:
-                unmatched.append(f"表格第 {row_idx} 行缺少代码或名称：{' / '.join(cells[:4])}")
-        else:
-            # Headerless table row: treat as a single natural-language/structured line
-            line_text = " ".join(cells)
-            line_ops, line_unmatched = _parse_nl_clauses(line_text, holdings)
-            parsed.extend(line_ops)
-            unmatched.extend(line_unmatched)
-    return parsed, unmatched
-
-
-def _extract_nl_fields(clause: str) -> dict[str, Any]:
-    out: dict[str, Any] = {}
-    code_match = _CODE_TOKEN_RE.search(clause)
-    if code_match:
-        out["code"] = code_match.group(1)
-
-    # Buy date
-    m_date = re.search(r"(?:买入日期|建仓日期|日期)?\s*[:：为是]?\s*(\d{4}[-/.]\d{1,2}[-/.]\d{1,2})", clause)
-    if m_date:
-        out["buy_date"] = _safe_date(m_date.group(1))
-
-    # Shares
-    m_shares = re.search(
-        r"(?:(?:股数|持仓股数|持股|数量|加仓|增持|补仓|买入|减仓|减持|卖出)\s*[:：为是]?\s*(\d+(?:,\d{3})*(?:\.\d+)?)\s*股|"
-        r"(\d+(?:,\d{3})*(?:\.\d+)?)\s*股|"
-        r"(?:股数|持仓股数|持股数量)\s*[:：为是]?\s*(\d+(?:,\d{3})*(?:\.\d+)?))",
-        clause,
-    )
-    if m_shares:
-        raw = next(g for g in m_shares.groups() if g is not None)
-        out["shares"] = _safe_float(raw)
-
-    # Cost price
-    m_cost = re.search(
-        r"(?:成本价|成本|均价|买入价|成交价|单价|价格|@)\s*[:：为是]?\s*[¥￥]?\s*(\d+(?:,\d{3})*(?:\.\d+)?)",
-        clause,
-    )
-    if m_cost:
-        out["cost_price"] = _safe_float(m_cost.group(1))
-
-    # Yield rate
-    m_yield = re.search(
-        r"(?:持有收益率|收益率|盈亏率|收益|涨跌幅)\s*[:：为是]?\s*([+-]?\d+(?:\.\d+)?)\s*%?",
-        clause,
-    )
-    if not m_yield:
-        m_yield = re.search(r"([+-]?\d+(?:\.\d+)?)\s*%", clause)
-    if m_yield:
-        out["yield_rate"] = _safe_float(m_yield.group(1))
-
-    # Holding amount (explicit label or `<num>元/万元` when not cost price)
-    m_amt = re.search(
-        r"(?:持有金额|持仓金额|金额|市值|持仓|加仓|增持|补仓|定投|申购|减仓|赎回|买入)\s*[:：为是]?\s*[¥￥]?\s*(\d+(?:,\d{3})*(?:\.\d+)?)(万)?\s*(?:元|块)?(?!\s*股)",
-        clause,
-    )
-    if m_amt:
-        # Avoid capturing the bare 6-digit code or cost price
-        matched_str = m_amt.group(0)
-        num_text = m_amt.group(1) + (m_amt.group(2) or "")
-        if not (out.get("code") and num_text == re.sub(r"\D", "", out["code"]) and "元" not in matched_str and "金额" not in matched_str and "市值" not in matched_str):
-            if "股" not in matched_str and not re.search(r"(?:成本|均价|价格|单价)", matched_str):
-                out["holding_amount"] = _safe_float(num_text)
-    if "holding_amount" not in out:
-        m_yuan = re.search(r"(?<![成本价格均单@])(\d+(?:,\d{3})*(?:\.\d+)?)(万)?\s*元", clause)
-        if m_yuan:
-            # Make sure this isn't immediately after cost_price label
-            prefix = clause[max(0, m_yuan.start() - 5):m_yuan.start()]
-            if not any(k in prefix for k in ("成本", "均价", "价格", "单价", "买入价", "成交价")):
-                out["holding_amount"] = _safe_float(m_yuan.group(1) + (m_yuan.group(2) or ""))
-
-    # Fallback: if headerless space-separated line like `011144 华安汇宏 5500.20 -18.5%`
-    if "holding_amount" not in out and "shares" not in out and out.get("code"):
-        remainder = clause.replace(out["code"], " ")
-        remainder = re.sub(r"[+-]?\d+(?:\.\d+)?\s*%", " ", remainder)
-        bare_nums = re.findall(r"(?<![A-Za-z0-9.])\d+(?:,\d{3})*(?:\.\d+)?(?![A-Za-z0-9.%])", remainder)
-        if len(bare_nums) == 1:
-            out["holding_amount"] = _safe_float(bare_nums[0])
-
-    # Extract candidate Chinese/English name text
-    stripped = _CODE_TOKEN_RE.sub(" ", clause)
-    stripped = re.sub(r"\d{4}[-/.]\d{1,2}[-/.]\d{1,2}", " ", stripped)
-    stripped = re.sub(r"[+-]?\d+(?:,\d{3})*(?:\.\d+)?\s*(?:万元|万|元|股|%)?", " ", stripped)
-    for kw in (
-        *_DELETE_KEYWORDS, *_ADD_KEYWORDS, *_REDUCE_KEYWORDS, *_SET_KEYWORDS,
-        "持有金额", "持仓金额", "金额", "市值", "收益率", "盈亏率", "收益", "股数",
-        "成本价", "成本", "均价", "价格", "买入价", "买入", "把", "将", "的", "为", "到", "成", "股票", "基金",
-    ):
-        stripped = stripped.replace(kw, " ")
-    name_tokens = [tok.strip(" ，,、:：()（）") for tok in re.split(r"[\s,，:：]+", stripped) if len(tok.strip(" ，,、:：")) >= 2]
-    if name_tokens:
-        out["name"] = max(name_tokens, key=len)
-
-    return out
-
-
-def _parse_nl_clauses(text: str, holdings: list[Any]) -> tuple[list[dict[str, Any]], list[str]]:
-    clauses = [c.strip() for c in re.split(r"[\n;；。]+", text) if c.strip()]
-    parsed: list[dict[str, Any]] = []
-    unmatched: list[str] = []
-
-    for clause in clauses:
-        low = clause.lower()
-        fields = _extract_nl_fields(clause)
-        existing = _match_existing_holding(
-            holdings,
-            code=fields.get("code"),
-            name=fields.get("name"),
-            raw_clause=clause,
-        )
-
-        # Determine intent
-        if any(kw in clause for kw in _DELETE_KEYWORDS):
-            intent = "delete"
-        elif any(kw in clause for kw in _ADD_KEYWORDS):
-            intent = "add_delta"
-        elif any(kw in clause for kw in _REDUCE_KEYWORDS):
-            intent = "reduce_delta"
-        elif "买入" in clause:
-            if existing is not None and not any(kw in clause for kw in ("改为", "改成", "设为", "总共", "现有", "新增", "建仓")):
-                intent = "add_delta"
-            else:
-                intent = "set"
-        else:
-            intent = "set"
-
-        # Infer asset type
-        inferred_type: str | None = None
-        if existing is not None:
-            inferred_type = existing.type
-        elif fields.get("code") and re.match(r"^(sh|sz|bj)\d{6}$", fields["code"].lower()):
-            inferred_type = "stock"
-        elif fields.get("shares") is not None or fields.get("cost_price") is not None or any(k in low for k in ("股票", "a股", "股数", "成本价")):
-            inferred_type = "stock"
-        elif fields.get("holding_amount") is not None or fields.get("yield_rate") is not None or any(k in low for k in _FUND_HINTS):
-            inferred_type = "fund"
-
-        if not existing and not fields.get("code") and not fields.get("name"):
-            unmatched.append(f"未能识别标的：{clause}")
-            continue
-
-        if intent != "delete" and not any(
-            fields.get(k) is not None for k in ("holding_amount", "yield_rate", "shares", "cost_price", "buy_date")
-        ):
-            unmatched.append(f"指令缺少具体数值（金额/股数/成本/收益率）：{clause}")
-            continue
-
-        op: dict[str, Any] = {
-            "intent": intent,
-            "type": inferred_type,
-            "code": fields.get("code") or (existing.code if existing else None),
-            "name": fields.get("name") or (existing.name if existing else None),
-            "holding_amount": fields.get("holding_amount"),
-            "yield_rate": fields.get("yield_rate"),
-            "shares": fields.get("shares"),
-            "cost_price": fields.get("cost_price"),
-            "buy_date": fields.get("buy_date"),
-            "confidence": 0.95 if existing or fields.get("code") else 0.78,
-            "note": clause[:80],
-            "_matched_id": existing.id if existing else None,
-        }
-        parsed.append(op)
-    return parsed, unmatched
-
-
-def _extract_json_block(text: str) -> dict[str, Any]:
-    cleaned = text.strip()
-    fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", cleaned, re.DOTALL)
-    if fence:
-        cleaned = fence.group(1)
-    else:
-        start = cleaned.find("{")
-        end = cleaned.rfind("}")
-        if start != -1 and end != -1 and end > start:
-            cleaned = cleaned[start : end + 1]
-    data = json.loads(cleaned)
-    if not isinstance(data, dict):
-        raise ValueError("Model output must be a JSON object")
-    return data
-
-
-def _build_vision_prompt(holdings: list[Any], instruction: str, reconcile_mode: str) -> str:
-    catalog = [
-        {
-            "type": h.type,
-            "code": h.code,
-            "name": h.name,
-            "holding_amount": h.holding_amount,
-            "yield_rate": h.yield_rate,
-            "shares": h.shares,
-            "cost_price": h.cost_price,
-        }
-        for h in holdings
-    ]
-    return (
-        "你是专业的中国股票与公募基金持仓对账解析助手。"
-        "请结合用户提供的持仓截图和文字说明，提取所有持仓变更或持仓条目，输出严格 JSON 对象（不要输出任何额外说明文字）。\n"
-        f"当前对账模式：{reconcile_mode}（patch=仅提取提及或截图中的持仓变更；full_snapshot=截图/文本代表完整持仓列表）。\n"
-        f"用户现有持仓清单（用于精确匹配截图中被截断的基金/股票简称与代码）：\n{json.dumps(catalog, ensure_ascii=False)}\n"
-        "输出 JSON 格式：\n"
-        "{\n"
-        '  "operations": [\n'
-        "    {\n"
-        '      "intent": "set | add_delta | reduce_delta | delete",\n'
-        '      "type": "stock | fund",\n'
-        '      "code": "股票用 sh/sz/bj+6位代码（如 sh600036），基金用6位数字（如 011144），无法确定填 null",\n'
-        '      "name": "资产名称",\n'
-        '      "holding_amount": 基金持有金额(元，数字或null),\n'
-        '      "yield_rate": 基金持有收益率(百分比数值，如 -18.5 表示 -18.5%，数字或null),\n'
-        '      "shares": 股票持有股数(数字或null),\n'
-        '      "cost_price": 股票成本价(数字或null),\n'
-        '      "buy_date": "YYYY-MM-DD 或 null",\n'
-        '      "confidence": 0.0到1.0,\n'
-        '      "note": "简短识别依据"\n'
-        "    }\n"
-        "  ],\n"
-        '  "warnings": ["如有模糊或不确定之处请列出"]\n'
-        "}\n"
-        "规则：\n"
-        "1. 支付宝/天天基金/蚂蚁财富截图中的基金一般有「金额/持有金额」和「持有收益率(%)」，填 type=fund、holding_amount、yield_rate。\n"
-        "2. 同花顺/东方财富/券商 App 中的 A 股/场内 ETF 一般有「持仓/股数」和「成本价」，填 type=stock、shares、cost_price。\n"
-        "3. 如果截图中名称与现有持仓高度匹配，请直接复用现有持仓的 code 和 type。\n"
-        "4. 不要编造截图中不存在的标的或数字；无法确认的字段填 null。\n"
-        + (f"\n用户补充文字说明：\n{instruction}\n" if instruction.strip() else "")
-    )
-
-
-async def _parse_with_vision_llm(
-    vision: VisionModelConfig,
-    instruction: str,
-    images: list[str],
-    holdings: list[Any],
-    reconcile_mode: str,
-) -> tuple[list[dict[str, Any]], list[str], str]:
-    decoded_images = [_decode_image(img) for img in images]
-    prompt = _build_vision_prompt(holdings, instruction, reconcile_mode)
-
-    timeout = aiohttp.ClientTimeout(total=45)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
-        if vision.provider == "gemini":
-            model_name = vision.model or "gemini-2.5-flash"
-            if not _GEMINI_MODEL_RE.fullmatch(model_name):
-                raise ApplicationError(422, "Gemini 模型名称格式无效。")
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
-            parts: list[dict[str, Any]] = [{"text": prompt}]
-            for mime, b64_data in decoded_images:
-                parts.append({"inline_data": {"mime_type": mime, "data": b64_data}})
-            payload = {
-                "contents": [{"role": "user", "parts": parts}],
-                "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json"},
-            }
-            headers = {"x-goog-api-key": vision.api_key, "Content-Type": "application/json"}
-            try:
-                async with session.post(url, json=payload, headers=headers) as resp:
-                    raw_text = await resp.text()
-                    if resp.status >= 400:
-                        raise ApplicationError(502, f"Gemini 视觉接口返回错误 (HTTP {resp.status})，请检查 API Key 与模型名。")
-                    data = json.loads(raw_text)
-            except ApplicationError:
-                raise
-            except (aiohttp.ClientError, asyncio.TimeoutError):
-                raise ApplicationError(504, "调用 Gemini 视觉模型超时或网络不可达。") from None
-            try:
-                content = data["candidates"][0]["content"]["parts"][0]["text"]
-            except (KeyError, IndexError, TypeError):
-                raise ApplicationError(502, "Gemini 视觉模型未返回有效识别内容。") from None
-            parser_label = f"vision:gemini:{model_name}"
-        else:
-            url = validate_vision_endpoint(vision.base_url or "https://api.openai.com/v1/chat/completions")
-            model_name = vision.model or "gpt-4o-mini"
-            user_content: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
-            for mime, b64_data in decoded_images:
-                user_content.append({
-                    "type": "image_url",
-                    "image_url": {"url": f"data:{mime};base64,{b64_data}"},
-                })
-            payload = {
-                "model": model_name,
-                "temperature": 0.1,
-                "messages": [{"role": "user", "content": user_content}],
-                "response_format": {"type": "json_object"},
-            }
-            headers = {"Authorization": f"Bearer {vision.api_key}", "Content-Type": "application/json"}
-            try:
-                async with session.post(url, json=payload, headers=headers) as resp:
-                    raw_text = await resp.text()
-                    if resp.status >= 400:
-                        raise ApplicationError(502, f"视觉模型接口返回错误 (HTTP {resp.status})，请检查接口地址、API Key 与模型名。")
-                    data = json.loads(raw_text)
-            except ApplicationError:
-                raise
-            except (aiohttp.ClientError, asyncio.TimeoutError):
-                raise ApplicationError(504, "调用视觉模型接口超时或网络不可达。") from None
-            try:
-                content = data["choices"][0]["message"]["content"]
-            except (KeyError, IndexError, TypeError):
-                raise ApplicationError(502, "视觉模型未返回有效识别内容。") from None
-            parser_label = f"vision:openai_compatible:{model_name}"
-
-    try:
-        parsed_json = _extract_json_block(content)
-    except Exception:
-        raise ApplicationError(502, "视觉模型返回的 JSON 无法解析，请重试或补充文字说明。") from None
-
-    ops = parsed_json.get("operations")
-    if not isinstance(ops, list):
-        raise ApplicationError(502, "视觉模型返回缺少 operations 列表。")
-    warnings = [str(w) for w in (parsed_json.get("warnings") or []) if w]
-    return [o for o in ops if isinstance(o, dict)], warnings, parser_label
+__all__ = [
+    "MAX_IMAGE_BYTES",
+    "validate_vision_endpoint",
+    "build_reconcile_preview",
+    "_safe_float",
+    "_safe_date",
+    "_clean_name_text",
+    "_is_forbidden_ip",
+    "_decode_image",
+    "_match_existing_holding",
+    "_looks_like_delimited_table",
+    "_parse_delimited_table",
+    "_extract_nl_fields",
+    "_parse_nl_clauses",
+    "_extract_json_block",
+    "_build_vision_prompt",
+    "_parse_with_vision_llm",
+    "_resolve_unknown_asset",
+    "_holding_snapshot",
+    "_fmt_num",
+    "_numbers_equal",
+    "_CODE_TOKEN_RE",
+    "_DATA_URL_RE",
+    "_GEMINI_MODEL_RE",
+    "_DELETE_KEYWORDS",
+    "_ADD_KEYWORDS",
+    "_REDUCE_KEYWORDS",
+    "_SET_KEYWORDS",
+    "_STOCK_HINTS",
+    "_FUND_HINTS",
+]
 
 
 async def _resolve_unknown_asset(
