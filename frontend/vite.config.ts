@@ -42,10 +42,32 @@ export default defineConfig({
         workspace: fileURLToPath(new URL('./workspace.html', import.meta.url)),
       },
       output: {
-        manualChunks: {
-          react: ['react', 'react-dom', 'react-router-dom'],
-          antd: ['antd', '@ant-design/icons', 'dayjs'],
-          echarts: ['echarts', 'echarts-for-react'],
+        manualChunks(id) {
+          if (!id.includes('node_modules')) return undefined
+          if (id.includes('/echarts/') || id.includes('/zrender/')) return 'echarts'
+          if (id.includes('/@ant-design/icons')) return 'antd-icons'
+          if (
+            id.includes('/rc-') ||
+            id.includes('/@rc-component/') ||
+            id.includes('/@ant-design/cssinjs') ||
+            id.includes('/@ant-design/colors') ||
+            id.includes('/@ctrl/tinycolor') ||
+            id.includes('/@babel/runtime/') ||
+            id.includes('/dayjs/') ||
+            id.includes('/classnames/')
+          ) {
+            return 'antd-rc'
+          }
+          if (id.includes('/antd/')) return 'antd'
+          if (
+            id.includes('/react/') ||
+            id.includes('/react-dom/') ||
+            id.includes('/react-router') ||
+            id.includes('/scheduler/')
+          ) {
+            return 'react'
+          }
+          return undefined
         },
       },
     },
